@@ -13,6 +13,7 @@ const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const persistedRecordSchema = agentGuardStatusSchema.extend({
   lastUserMessageAt: z.string().nullable().default(null),
   llmVerdict: z.enum(["needs_reply", "not_needed"]).nullable().default(null),
+  unreadMode: z.enum(["daemon", "board"]).nullable().default(null),
 });
 
 export type GuardRecord = z.infer<typeof persistedRecordSchema>;

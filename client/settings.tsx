@@ -412,7 +412,7 @@ export function ReplyGuardSettingsScreen({ theme, layout }: PluginSurfaceProps) 
         </Text>
         {canMarkUnread === false ? (
           <Text style={styles.errorText}>
-            提示：当前主机未检测到 daemon markAgentUnread 接口，仅支持胶囊展示与桌面提醒。
+            提示：当前主机未检测到本地 Paseo daemon 接口，仅支持胶囊展示与桌面提醒。
           </Text>
         ) : null}
       </View>

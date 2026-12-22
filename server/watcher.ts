@@ -1,7 +1,10 @@
 import type { PluginHandlerContext, PluginNotifications } from "@getpaseo/plugin/server";
 import type { AgentGuardStatus } from "../shared/contracts";
 import type { ReplyGuardSettings } from "../shared/settings";
-import { readBetterPaseoExplicitReads } from "./better-paseo-reads";
+import {
+  readBetterPaseoExplicitReads,
+  readBetterPaseoExplicitUnreads,
+} from "./better-paseo-reads";
 import { classifyAgentReplyNeed, HELPER_LABEL_KEY } from "./classifier";
 import { hasHostDaemon, markAgentUnreadOnHost } from "./daemon-unread";
 import { GuardStore, type GuardRecord } from "./store";
@@ -135,6 +138,7 @@ export class ReplyGuardWatcher {
       updatedAt: now,
       lastUserMessageAt: snap.lastUserMessageAt ?? null,
       llmVerdict: null,
+      unreadMode: null,
     };
     this.store.set(record);
   }
@@ -178,6 +182,7 @@ export class ReplyGuardWatcher {
       updatedAt: now,
       lastUserMessageAt: snap?.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
       llmVerdict: prev?.llmVerdict ?? null,
+      unreadMode: null,
     };
     this.store.set(record);
     console.log(`[reply-guard] ${agentId} -> dismissed (${record.category}): ${reason}`);
@@ -189,11 +194,11 @@ export class ReplyGuardWatcher {
     paseo: PaseoApi,
   ): Promise<{ ok: boolean; error: string | null; status: AgentGuardStatus }> {
     this.attachPaseo(paseo);
-    const res = await markAgentUnreadOnHost(agentId);
     const prev = this.store.get(agentId);
     const snap = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent as
       | AgentSnapshotLike
       | undefined;
+    const res = await markAgentUnreadOnHost(agentId, { workspaceId: snap?.workspaceId });
     const now = Date.now();
     if (res.ok) {
       this.store.set({
@@ -212,6 +217,7 @@ export class ReplyGuardWatcher {
         lastUserMessageAt: snap?.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
         // User explicitly asked to keep unread -> recall again if reopened and forgotten.
         llmVerdict: "needs_reply",
+        unreadMode: res.daemonMarked ? "daemon" : "board",
       });
     }
     return { ok: res.ok, error: res.error, status: this.store.getPublic(agentId) };
@@ -240,6 +246,7 @@ export class ReplyGuardWatcher {
       updatedAt: now,
       lastUserMessageAt: snap?.lastUserMessageAt ?? prev?.lastUserMessageAt ?? null,
       llmVerdict: "needs_reply",
+      unreadMode: null,
     });
     return this.store.getPublic(agentId);
   }
@@ -278,9 +285,12 @@ export class ReplyGuardWatcher {
       const records = this.store.listAll();
       if (records.length === 0) return;
 
-      const explicitReads = settings.respectBetterPaseoMarkRead
-        ? await readBetterPaseoExplicitReads()
-        : new Map<string, number>();
+      const [explicitReads, explicitUnreads] = await Promise.all([
+        settings.respectBetterPaseoMarkRead
+          ? readBetterPaseoExplicitReads()
+          : Promise.resolve(new Map<string, number>()),
+        readBetterPaseoExplicitUnreads(),
+      ]);
 
       for (const rec of records) {
         if (this.disposed) return;
@@ -316,9 +326,9 @@ export class ReplyGuardWatcher {
         if (rec.state === "unread") {
           await this.processUnread(rec, paseo, now);
         } else if (rec.state === "needs_reply") {
-          await this.processNeedsReply(rec, paseo, now);
+          await this.processNeedsReply(rec, paseo, now, explicitUnreads);
         } else if (rec.state === "watching") {
-          await this.processWatching(rec, paseo, settings, now);
+          await this.processWatching(rec, paseo, settings, now, explicitUnreads);
         }
       }
     } catch (error) {
@@ -358,7 +368,7 @@ export class ReplyGuardWatcher {
       return;
     }
 
-    const unreadRes = await markAgentUnreadOnHost(rec.agentId);
+    const unreadRes = await markAgentUnreadOnHost(rec.agentId, { workspaceId: snap?.workspaceId });
     const title = snap?.title ?? rec.title ?? rec.agentId;
     const nextCount = (rec.recallCount ?? 0) + (unreadRes.ok ? 1 : 0);
     const reason = "定时延后到期，已推回 Better Paseo 待查看";
@@ -373,6 +383,7 @@ export class ReplyGuardWatcher {
       snoozeUntil: null,
       updatedAt: now,
       llmVerdict: "needs_reply",
+      unreadMode: unreadRes.ok ? (unreadRes.daemonMarked ? "daemon" : "board") : rec.unreadMode,
     });
 
     if (unreadRes.ok && settings.sendNotification) {
@@ -409,19 +420,26 @@ export class ReplyGuardWatcher {
    * without replying, archiving, closing the tab, or explicitly marking read in Better Paseo,
    * enter `watching` again so it gets re-recalled after `graceMinutes` (with 0 extra LLM cost!).
    */
-  private async processNeedsReply(rec: GuardRecord, paseo: PaseoApi, now: number): Promise<void> {
+  private async processNeedsReply(
+    rec: GuardRecord,
+    paseo: PaseoApi,
+    now: number,
+    explicitUnreads: Map<string, number>,
+  ): Promise<void> {
     const snap = await this.refreshAgent(paseo, rec.agentId);
     if (this.isStaleOrActive(rec, snap)) {
       this.store.delete(rec.agentId);
       return;
     }
-    if (snap && snap.requiresAttention === false) {
+    const stillBoardUnread = rec.unreadMode === "board" && explicitUnreads.has(rec.agentId);
+    if (!stillBoardUnread && snap && snap.requiresAttention === false) {
       this.store.set({
         ...rec,
         title: snap.title ?? rec.title,
         state: "watching",
         readAt: now,
         updatedAt: now,
+        unreadMode: null,
       });
     }
   }
@@ -431,20 +449,25 @@ export class ReplyGuardWatcher {
     paseo: PaseoApi,
     settings: ReplyGuardSettings,
     now: number,
+    explicitUnreads: Map<string, number>,
   ): Promise<void> {
     const snap = await this.refreshAgent(paseo, rec.agentId);
     if (this.isStaleOrActive(rec, snap)) {
       this.store.delete(rec.agentId);
       return;
     }
-    // If user manually marked unread in Better Paseo, return to unread / needs_reply without calling LLM.
-    if (snap && snap.requiresAttention === true) {
+    // If user manually marked unread in Paseo or Better Paseo, return to unread / needs_reply without calling LLM.
+    const boardUnreadMs = explicitUnreads.get(rec.agentId);
+    const markedUnreadOnBoard =
+      boardUnreadMs !== undefined && boardUnreadMs > (rec.readAt ?? rec.turnFinishedAt ?? 0);
+    if ((snap && snap.requiresAttention === true) || markedUnreadOnBoard) {
       this.store.set({
         ...rec,
-        title: snap.title ?? rec.title,
+        title: snap?.title ?? rec.title,
         state: rec.llmVerdict === "needs_reply" ? "needs_reply" : "unread",
         readAt: null,
         updatedAt: now,
+        unreadMode: snap?.requiresAttention === true ? "daemon" : "board",
       });
       return;
     }
@@ -472,7 +495,7 @@ export class ReplyGuardWatcher {
     settings: ReplyGuardSettings,
     now: number,
   ): Promise<void> {
-    const unreadRes = await markAgentUnreadOnHost(rec.agentId);
+    const unreadRes = await markAgentUnreadOnHost(rec.agentId, { workspaceId: snap?.workspaceId });
     const title = snap?.title ?? rec.title ?? rec.agentId;
     const nextCount = (rec.recallCount ?? 0) + (unreadRes.ok ? 1 : 0);
     const baseReason = rec.reason || "此任务仍在等你回复";
@@ -486,6 +509,7 @@ export class ReplyGuardWatcher {
       readAt: null,
       reopenedAt: unreadRes.ok ? now : rec.reopenedAt,
       updatedAt: now,
+      unreadMode: unreadRes.ok ? (unreadRes.daemonMarked ? "daemon" : "board") : rec.unreadMode,
     });
 
     console.log(
@@ -543,6 +567,7 @@ export class ReplyGuardWatcher {
       updatedAt: startedAt,
       lastUserMessageAt: baselineUserAt,
       llmVerdict: prev?.llmVerdict ?? null,
+      unreadMode: prev?.unreadMode ?? null,
     });
 
     try {
@@ -576,6 +601,7 @@ export class ReplyGuardWatcher {
               snoozeUntil: null,
               lastUserMessageAt: baselineUserAt,
               llmVerdict: null,
+              unreadMode: null,
             }),
             state: "dismissed",
             reason: "已在 Better Paseo 明确标为已读，停止召回",
@@ -617,6 +643,7 @@ export class ReplyGuardWatcher {
           updatedAt: doneAt,
           lastUserMessageAt: baselineUserAt,
           llmVerdict: "not_needed",
+          unreadMode: null,
         });
         console.log(`[reply-guard] ${agentId} -> not_needed (${result.category}): ${result.reason}`);
         return { ok: true, error: null, status: this.store.getPublic(agentId) };
@@ -625,11 +652,15 @@ export class ReplyGuardWatcher {
       let reopenedAt: number | null = prev?.reopenedAt ?? null;
       let unreadError: string | null = null;
       let nextRecallCount = prev?.recallCount ?? 0;
+      let unreadMode: "daemon" | "board" | null = prev?.unreadMode ?? null;
       if (options.autoMarkUnread) {
-        const unreadRes = await markAgentUnreadOnHost(agentId);
+        const unreadRes = await markAgentUnreadOnHost(agentId, {
+          workspaceId: afterSnap.workspaceId ?? beforeSnap.workspaceId,
+        });
         if (unreadRes.ok) {
           reopenedAt = doneAt;
           nextRecallCount += 1;
+          unreadMode = unreadRes.daemonMarked ? "daemon" : "board";
         } else {
           unreadError = unreadRes.error;
         }
@@ -650,6 +681,7 @@ export class ReplyGuardWatcher {
         updatedAt: doneAt,
         lastUserMessageAt: baselineUserAt,
         llmVerdict: "needs_reply",
+        unreadMode,
       });
 
       console.log(
@@ -684,6 +716,7 @@ export class ReplyGuardWatcher {
         updatedAt: Date.now(),
         lastUserMessageAt: baselineUserAt,
         llmVerdict: prev?.llmVerdict ?? null,
+        unreadMode: prev?.unreadMode ?? null,
       });
       return { ok: false, error: msg, status: this.store.getPublic(agentId) };
     } finally {
