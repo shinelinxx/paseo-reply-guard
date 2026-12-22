@@ -1,0 +1,15 @@
+{
+  "id": "reply-guard",
+  "name": "Reply Guard",
+  "description": "Companion for Better Paseo: detects agents you opened and forgot to reply to, confirms with a fast LLM whether a reply is truly needed, and bounces them back to unread.",
+  "translations": {
+    "zh-CN": {
+      "name": "回复哨兵",
+      "description": "Better Paseo 零重合伴侣：监测点开后忘回的会话，用轻量 LLM 确认是否真的需要回复，需要时自动标回未读弹回「待查看」。"
+    }
+  },
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.20.0"
+  }
+}
